@@ -2,28 +2,31 @@ Title: verse.exe compiles every .verse file in the folder as one program and ans
 
 verse.exe compiles only the file that it runs, so a function in another file of the same folder cannot be called,
 and an editor has no way to check Verse code with the compiler that runs it. This patch makes verse.exe compile
-every .verse file directly in the folder of the file it runs as one program, up to 500 files and 32 MB. It also adds
---ide-request, which reads one request of an editor from stdin and writes the answer to stdout as one line of JSON:
-the diagnostics of a folder, or the hover text or the definition at a position. A run and a request build in the
-same IDE with the same build settings, so the editor reports the errors that a run would. The definitions come from
-Epic's VerseAssist module, which this patch links. Both leave out the UTF-8 byte order mark at the start of a file,
-which editors do not show, so that the columns of its first line match the editor. It applies to
+every .verse file directly in the folder of the file it runs as one program, up to 500 files and 32 MB. A file that
+defines Main is a program of its own with the files that define no Main, so one folder can hold several programs. It
+also adds --ide-request, which reads one request of an editor from stdin and writes the answer to stdout as one line
+of JSON: the diagnostics of a folder, or the hover text or the definition at a position. A run and a request build
+in the same IDE with the same build settings, so the editor reports the errors that a run would. The definitions
+come from Epic's VerseAssist module, which this patch links. Both leave out the UTF-8 byte order mark at the start
+of a file, which editors do not show, so that the columns of its first line match the editor. It applies to
 ue6-main-f9f48a4bf1b9 and ue6-main-7dc0dff55638.
 
 diff --git a/Engine/Source/Programs/VerseCmd/Private/IdeRequest.cpp b/Engine/Source/Programs/VerseCmd/Private/IdeRequest.cpp
 new file mode 100644
-index 000000000000..aa8263c260b0
+index 000000000000..203dab788651
 --- /dev/null
 +++ b/Engine/Source/Programs/VerseCmd/Private/IdeRequest.cpp
-@@ -0,0 +1,722 @@
+@@ -0,0 +1,810 @@
 +// Copyright (c) 2026 Naotsun
 +
 +// VersePlayground: the analysis mode of verse.exe for an editor.
 +//
-+// A request names a folder, and the program is every .verse file directly in it, as for a run (ListProgramFiles). The
-+// open documents of the editor come with the request as overrides, and their text is compiled instead of the file on
-+// disk. The program is built in the IDE and with the build settings of a run (MakeScriptIde, MakeProgramBuildSettings),
-+// so the editor reports the errors that a run would.
++// A request names a folder, and the program is every .verse file directly in it, as for a run (ListProgramFiles). When
++// several of the files define Main, each of them is a program of its own with the files that define no Main, as for a
++// run of it: a check builds every such program and reports the diagnostics of all of them once, and a hover or a
++// definition builds the program of its target. The open documents of the editor come with the request as overrides,
++// and their text is compiled instead of the file on disk. The program is built in the IDE and with the build settings
++// of a run (MakeScriptIde, MakeProgramBuildSettings), so the editor reports the errors that a run would.
 +//
 +// Positions in requests and answers are 0-based lines and 0-based UTF-8 byte offsets within the line, and the end of
 +// a range is excluded, which is how uLang counts them. Paths are absolute and use '/' as the separator.
@@ -88,6 +91,9 @@ index 000000000000..aa8263c260b0
 +
 +    // The text, which points into the request document.
 +    uLang::CUTF8StringView Text;
++
++    // Whether the text defines Main (VerseCmd::DefinesMain).
++    bool bDefinesMain = false;
 +};
 +
 +struct FIdeRequest
@@ -116,6 +122,9 @@ index 000000000000..aa8263c260b0
 +
 +    // The index in FIdeRequest::Overrides of the text to compile, or INDEX_NONE to compile the file on disk.
 +    int32 OverrideIndex = INDEX_NONE;
++
++    // Whether the text to compile defines Main, which makes the file a program of its own.
++    bool bDefinesMain = false;
 +};
 +
 +// One diagnostic of the answer.
@@ -447,6 +456,7 @@ index 000000000000..aa8263c260b0
 +        }
 +
 +        Override.Text = uLang::CUTF8StringView(Text->GetString(), Text->GetStringLength());
++        Override.bDefinesMain = VerseCmd::DefinesMain(Text->GetString(), Text->GetStringLength());
 +        InOutRequest.Overrides.Add(MoveTemp(Override));
 +    }
 +    return true;
@@ -535,8 +545,13 @@ index 000000000000..aa8263c260b0
 +                IsOverrideUsed[Index] = true;
 +                File.Path = Request.Overrides[Index].Path;
 +                File.OverrideIndex = Index;
++                File.bDefinesMain = Request.Overrides[Index].bDefinesMain;
 +                break;
 +            }
++        }
++        if (File.OverrideIndex == INDEX_NONE)
++        {
++            File.bDefinesMain = VerseCmd::FileDefinesMain(File.Path);
 +        }
 +    }
 +
@@ -544,7 +559,9 @@ index 000000000000..aa8263c260b0
 +    {
 +        if (!IsOverrideUsed[Index])
 +        {
-+            OutFiles.Add(FProgramFile{.Path = Request.Overrides[Index].Path, .OverrideIndex = Index});
++            OutFiles.Add(FProgramFile{.Path = Request.Overrides[Index].Path,
++                                      .OverrideIndex = Index,
++                                      .bDefinesMain = Request.Overrides[Index].bDefinesMain});
 +        }
 +    }
 +
@@ -558,6 +575,65 @@ index 000000000000..aa8263c260b0
 +        return false;
 +    }
 +    return true;
++}
++
++// Returns the programs that the request builds from the files of the folder. A file that defines Main is a program of
++// its own with the files that define no Main, as for a run of it, so a folder with at most one such file is one program
++// of all its files. A check builds every program, so that every file is checked. A hover or a definition builds one:
++// the program of its target when the target defines Main, and otherwise the program of the first file that does.
++AUTORTFM_DISABLE TArray<TArray<FProgramFile>> GroupPrograms(const FIdeRequest& Request,
++                                                            const TArray<FProgramFile>& Files)
++{
++    TArray<int32> MainIndices;
++    for (int32 Index = 0; Index < Files.Num(); ++Index)
++    {
++        if (Files[Index].bDefinesMain)
++        {
++            MainIndices.Add(Index);
++        }
++    }
++
++    TArray<TArray<FProgramFile>> Programs;
++    if (MainIndices.Num() <= 1)
++    {
++        Programs.Add(Files);
++        return Programs;
++    }
++
++    if (Request.Kind == ERequestKind::Hover || Request.Kind == ERequestKind::Definition)
++    {
++        const int32 TargetIndex = Files.IndexOfByPredicate([&Request](const FProgramFile& File) {
++            return File.bDefinesMain && FPaths::IsSamePath(File.Path, Request.Target);
++        });
++        const int32 MainIndex = (TargetIndex != INDEX_NONE) ? TargetIndex : MainIndices[0];
++        MainIndices.Reset();
++        MainIndices.Add(MainIndex);
++    }
++
++    for (const int32 MainIndex : MainIndices)
++    {
++        TArray<FProgramFile>& Program = Programs.AddDefaulted_GetRef();
++        for (int32 Index = 0; Index < Files.Num(); ++Index)
++        {
++            if (Index == MainIndex || !Files[Index].bDefinesMain)
++            {
++                Program.Add(Files[Index]);
++            }
++        }
++    }
++    return Programs;
++}
++
++// Returns whether the two diagnostics say the same thing at the same place. A file that several programs share is
++// checked once per program, and each of its diagnostics is reported once.
++AUTORTFM_DISABLE bool IsSameDiagnostic(const FIdeDiagnostic& First, const FIdeDiagnostic& Second)
++{
++    return First.Code == Second.Code && !strcmp(First.Severity, Second.Severity) &&
++           First.Path.Equals(Second.Path, ESearchCase::CaseSensitive) &&
++           First.Message.Equals(Second.Message, ESearchCase::CaseSensitive) &&
++           First.Range.BeginRow() == Second.Range.BeginRow() &&
++           First.Range.BeginColumn() == Second.Range.BeginColumn() &&
++           First.Range.EndRow() == Second.Range.EndRow() && First.Range.EndColumn() == Second.Range.EndColumn();
 +}
 +
 +// Adds the files of the program to the IDE. The IDE does not keep the data sources that it is given, so the caller
@@ -709,32 +785,45 @@ index 000000000000..aa8263c260b0
 +        return AnswerFailure(Error);
 +    }
 +
-+    // The sink owns the storage of the diagnostics, so the IDE may keep the sink as long as it likes.
++    // The sink owns the storage of the diagnostics, so the IDE may keep the sink as long as it likes. The programs of a
++    // folder share files, so a diagnostic that an earlier program reported is not added again.
 +    TSharedRef<TArray<FIdeDiagnostic>> Diagnostics = MakeShared<TArray<FIdeDiagnostic>>();
-+    const TSharedRef<ISolarisIdeDiagnostics> Sink = MakeIdeDiagnostics(
-+        [Diagnostics](const FSolDiagnostic& Diagnostic) { Diagnostics->Add(MakeIdeDiagnostic(Diagnostic)); });
-+
-+    // ScriptIde keeps the source project, and DataSources keep the files, until the answer is written.
-+    TOptional<FScriptIde> ScriptIde = MakeScriptIde(Sink);
-+    if (!ScriptIde)
-+    {
-+        FString Failure = TEXT("verse.exe could not compile its own Verse code.");
-+        for (const FIdeDiagnostic& Diagnostic : *Diagnostics)
++    const TSharedRef<ISolarisIdeDiagnostics> Sink = MakeIdeDiagnostics([Diagnostics](const FSolDiagnostic& Diagnostic) {
++        FIdeDiagnostic IdeDiagnostic = MakeIdeDiagnostic(Diagnostic);
++        if (!Diagnostics->ContainsByPredicate(
++                [&IdeDiagnostic](const FIdeDiagnostic& Other) { return IsSameDiagnostic(Other, IdeDiagnostic); }))
 +        {
-+            Failure += TEXT("\n") + Diagnostic.Message;
++            Diagnostics->Add(MoveTemp(IdeDiagnostic));
 +        }
-+        return AnswerFailure(Failure);
-+    }
-+    const TArray<TSharedRef<ISolIdeDataSource>> DataSources = AddRequestFiles(*ScriptIde->Ide, Request, Files);
-+
-+    // BuildAll returns false when the program has errors, which the answer carries as diagnostics.
-+    ScriptIde->Ide->BuildAll(MakeProgramBuildSettings(), Sink);
++    });
 +
 +    TOptional<FHoverResult> Hover;
 +    TOptional<FDefinitionResult> Definition;
-+    if (Request.Kind == ERequestKind::Hover || Request.Kind == ERequestKind::Definition)
++    for (const TArray<FProgramFile>& ProgramFiles : GroupPrograms(Request, Files))
 +    {
-+        LookUp(*ScriptIde->Ide, Request, Files, Hover, Definition);
++        // ScriptIde keeps the source project, and DataSources keep the files, until the program has been looked at.
++        // Each program is built in an IDE of its own, so that the programs of a folder do not see each other.
++        TOptional<FScriptIde> ScriptIde = MakeScriptIde(Sink);
++        if (!ScriptIde)
++        {
++            FString Failure = TEXT("verse.exe could not compile its own Verse code.");
++            for (const FIdeDiagnostic& Diagnostic : *Diagnostics)
++            {
++                Failure += TEXT("\n") + Diagnostic.Message;
++            }
++            return AnswerFailure(Failure);
++        }
++        const TArray<TSharedRef<ISolIdeDataSource>> DataSources =
++            AddRequestFiles(*ScriptIde->Ide, Request, ProgramFiles);
++
++        // BuildAll returns false when the program has errors, which the answer carries as diagnostics.
++        ScriptIde->Ide->BuildAll(MakeProgramBuildSettings(), Sink);
++
++        // GroupPrograms gives a hover or a definition one program.
++        if (Request.Kind == ERequestKind::Hover || Request.Kind == ERequestKind::Definition)
++        {
++            LookUp(*ScriptIde->Ide, Request, ProgramFiles, Hover, Definition);
++        }
 +    }
 +    return AnswerSuccess(Request.Kind, *Diagnostics, Hover, Definition);
 +}
@@ -760,10 +849,10 @@ index 000000000000..6a1763471e4c
 +}
 diff --git a/Engine/Source/Programs/VerseCmd/Private/ProgramFiles.cpp b/Engine/Source/Programs/VerseCmd/Private/ProgramFiles.cpp
 new file mode 100644
-index 000000000000..feb9d1361df3
+index 000000000000..160dcb7c7f01
 --- /dev/null
 +++ b/Engine/Source/Programs/VerseCmd/Private/ProgramFiles.cpp
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,222 @@
 +// Copyright (c) 2026 Naotsun
 +
 +#include "ProgramFiles.h"
@@ -773,7 +862,8 @@ index 000000000000..feb9d1361df3
 +#include "Misc/Paths.h"
 +#include "ULangUEUtils.h"
 +#include "uLang/SourceProject/SourceDataProject.h"
-+#include <stdio.h> // for fprintf
++#include <stdio.h>  // for fprintf
++#include <string.h> // for memcmp and strlen
 +
 +AUTORTFM_DISABLE bool VerseCmd::ListProgramFiles(const FString& Folder, TArray<FString>& OutNames, FString& OutError)
 +{
@@ -810,6 +900,95 @@ index 000000000000..feb9d1361df3
 +    Names.Sort();
 +    OutNames = MoveTemp(Names);
 +    return true;
++}
++
++AUTORTFM_DISABLE bool VerseCmd::DefinesMain(const char* Text, int64 Length)
++{
++    int64 Index = (Length >= 3 && static_cast<uint8>(Text[0]) == 0xEF && static_cast<uint8>(Text[1]) == 0xBB &&
++                   static_cast<uint8>(Text[2]) == 0xBF)
++                      ? 3
++                      : 0;
++    const auto StartsWith = [Text, Length](int64 At, const char* Prefix) {
++        const int64 PrefixLength = static_cast<int64>(strlen(Prefix));
++        return Length - At >= PrefixLength && !memcmp(Text + At, Prefix, static_cast<size_t>(PrefixLength));
++    };
++    const auto SkipToLineEnd = [Text, Length](int64 At) {
++        while (At < Length && Text[At] != '\n')
++        {
++            ++At;
++        }
++        return At;
++    };
++
++    // Block comments <# #> nest. Only a definition at the start of a line is at the top level; one in a module or a
++    // class is indented. Strings are skipped to the end of their line, so that "<#" in one starts no comment.
++    int32 CommentDepth = 0;
++    bool bAtLineStart = true;
++    while (Index < Length)
++    {
++        if (CommentDepth == 0 && bAtLineStart && StartsWith(Index, "Main"))
++        {
++            int64 Next = Index + 4;
++            while (Next < Length && (Text[Next] == ' ' || Text[Next] == '\t'))
++            {
++                ++Next;
++            }
++            if (Next < Length && (Text[Next] == '(' || Text[Next] == '<'))
++            {
++                return true;
++            }
++        }
++        bAtLineStart = false;
++
++        if (Text[Index] == '\n')
++        {
++            bAtLineStart = true;
++            ++Index;
++        }
++        else if (CommentDepth == 0 && StartsWith(Index, "<#>"))
++        {
++            // An indented comment: the rest of the line and the indented lines below it, which define nothing.
++            Index = SkipToLineEnd(Index);
++        }
++        else if (StartsWith(Index, "<#"))
++        {
++            ++CommentDepth;
++            Index += 2;
++        }
++        else if (CommentDepth > 0 && StartsWith(Index, "#>"))
++        {
++            --CommentDepth;
++            Index += 2;
++        }
++        else if (CommentDepth == 0 && Text[Index] == '#')
++        {
++            Index = SkipToLineEnd(Index);
++        }
++        else if (CommentDepth == 0 && Text[Index] == '"')
++        {
++            ++Index;
++            while (Index < Length && Text[Index] != '"' && Text[Index] != '\n')
++            {
++                Index += (Text[Index] == '\\' && Index + 1 < Length && Text[Index + 1] != '\n') ? 2 : 1;
++            }
++            if (Index < Length && Text[Index] == '"')
++            {
++                ++Index;
++            }
++        }
++        else
++        {
++            ++Index;
++        }
++    }
++    return false;
++}
++
++AUTORTFM_DISABLE bool VerseCmd::FileDefinesMain(const FString& FilePath)
++{
++    TArray<uint8> Bytes;
++    return FFileHelper::LoadFileToArray(Bytes, *FilePath, FILEREAD_Silent) &&
++           DefinesMain(reinterpret_cast<const char*>(Bytes.GetData()), Bytes.Num());
 +}
 +
 +AUTORTFM_DISABLE TOptional<uLang::CUTF8String> VerseCmd::ReadTextWithoutByteOrderMark(const FString& FilePath)
@@ -877,13 +1056,16 @@ index 000000000000..feb9d1361df3
 +        return {};
 +    }
 +
++    // Each file that defines Main is a program of its own, so a program that starts at one leaves the others out.
++    const bool bScriptDefinesMain = FileDefinesMain(ScriptPath);
++
 +    // The IDE does not keep the data sources that it is given, so the caller keeps these until the build ends.
 +    TArray<TSharedRef<ISolIdeDataSource>> Sources;
 +    for (const FString& Name : Names)
 +    {
 +        const FString Path = FolderPrefix + Name;
 +        // BuildScript has already added the file to run.
-+        if (FPaths::IsSamePath(Path, ScriptPath))
++        if (FPaths::IsSamePath(Path, ScriptPath) || (bScriptDefinesMain && FileDefinesMain(Path)))
 +        {
 +            continue;
 +        }
@@ -895,14 +1077,16 @@ index 000000000000..feb9d1361df3
 +}
 diff --git a/Engine/Source/Programs/VerseCmd/Private/ProgramFiles.h b/Engine/Source/Programs/VerseCmd/Private/ProgramFiles.h
 new file mode 100644
-index 000000000000..294e5150a7c3
+index 000000000000..1f7221490849
 --- /dev/null
 +++ b/Engine/Source/Programs/VerseCmd/Private/ProgramFiles.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,62 @@
 +// Copyright (c) 2026 Naotsun
 +
 +// VersePlayground: the .verse files that make up one program. verse.exe compiles every .verse file directly in the
-+// folder of the file it runs, and an editor request checks the same files, so that the editor and a run agree.
++// folder of the file it runs, and an editor request checks the same files, so that the editor and a run agree. A file
++// that defines Main is a program of its own, together with the files of the folder that define no Main, so that one
++// folder can hold several programs that share those files.
 +
 +#pragma once
 +
@@ -927,6 +1111,13 @@ index 000000000000..294e5150a7c3
 +                                                     TArray<FString>& OutNames,
 +                                                     FString& OutError);
 +
++// Returns whether the text defines Main at the top level: a line that starts with "Main" followed by "(" or "<",
++// outside a comment. A file that defines Main is the start of a program. Text may start with a UTF-8 byte order mark.
++[[nodiscard]] AUTORTFM_DISABLE bool DefinesMain(const char* Text, int64 Length);
++
++// Returns whether the file on disk defines Main, as DefinesMain does. A file that cannot be read defines none.
++[[nodiscard]] AUTORTFM_DISABLE bool FileDefinesMain(const FString& FilePath);
++
 +// Returns the text of a file on disk that starts with a UTF-8 byte order mark, without the mark. Returns an empty
 +// optional for any other file, and for one that cannot be read, which the IDE then reads itself. The compiler would
 +// count the mark as 3 bytes of the first line, while an editor shows the line without it, so the columns of the
@@ -945,8 +1136,9 @@ index 000000000000..294e5150a7c3
 +                                                                             const FUtf8String& ScriptFilePath);
 +
 +// Adds the other .verse files in the folder of ScriptFilePath and returns their data sources, which the caller must
-+// keep until the build ends. Each path is the folder part of ScriptFilePath, up to and including its last '\' or
-+// '/', followed by the file name as spelled on disk, so the debugger sees the spelling that the client sends.
++// keep until the build ends. When the file to run defines Main, the other files that define Main are left out, because
++// each of them is a program of its own. Each path is the folder part of ScriptFilePath, up to and including its last
++// '\' or '/', followed by the file name as spelled on disk, so the debugger sees the spelling that the client sends.
 +// Prints the reason to stderr and returns an empty optional when the folder cannot be one program.
 +[[nodiscard]] AUTORTFM_DISABLE TOptional<TArray<TSharedRef<ISolIdeDataSource>>> AddProgramSources(
 +    ISolarisIde& Ide, const FUtf8String& ScriptFilePath);

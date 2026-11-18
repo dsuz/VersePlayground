@@ -62,7 +62,8 @@ UnrealEngine\Engine\Binaries\Win64\verse.exe Samples\HelloWorld\HelloWorld.verse
 
 `verse.exe` compiles every `.verse` file directly in the folder of the file you give it as one program (up to 500
 files and 32 MB; subfolders are not included) and calls `Main`. A function written in another file of the same folder
-can be used. Arguments after the script path are passed in `Args`. This needs the `verse-ide-analysis` engine patch
+can be used. A file that defines `Main` is a program of its own: when other files of the folder define `Main` too, they
+are left out, and only the files that define no `Main` are compiled with it. Arguments after the script path are passed in `Args`. This needs the `verse-ide-analysis` engine patch
 (see [Engine patches](#engine-patches)).
 
 ```verse
@@ -74,9 +75,10 @@ Compile errors are printed as `file(line,column,line,column): Verse compiler err
 
 ### Samples
 
-Each sample is a folder with one program in it. Keep to one program per folder for your own code too: running,
-debugging and the VS Code checks all treat the `.verse` files of a folder as one program, so two `Main` functions in
-one folder conflict (a "duplicate definition" compile error).
+Each sample is a folder with one program in it. A folder can also hold several programs: each `.verse` file that
+defines `Main` at the top level (a line that starts with `Main(` or `Main<`) is a program of its own, together with the
+files of the folder that define no `Main`. Running, debugging and the VS Code checks all follow this rule, so the
+programs can share helper files, and each of them can have definitions of the same name as another one.
 
 | File | Shows |
 |---|---|
@@ -187,7 +189,7 @@ checkout to another version, so switching versions and choosing other patches bo
 |---|---|
 | `debugger-constructor-self` | Debugging ends `verse.exe` when it stops inside a `<constructor>` function, or in a function that one calls. The engine calls the wrapper it generates for a constructor function without a Self, and the debugger stops the program when it lists a call stack with such a frame |
 | `verse-simulation-sleep` | `verse.exe` has no `Sleep`, and `GetSecondsSinceEpoch` returns the start time for the whole run. It links Epic's VerseSimulation module, which declares `Sleep` and `GetSimulationElapsedTime`, and implements them for a program without a game world: the clock advances each time the script resumes, and `Sleep` waits in real time, without counting the time stopped at a breakpoint |
-| `verse-ide-analysis` | `verse.exe` compiles only the file it runs, so a function in another file of the same folder cannot be called, and an editor cannot check Verse code with the compiler that runs it. It makes `verse.exe` compile every `.verse` file directly in the folder as one program (up to 500 files and 32 MB), and adds `--ide-request`, which answers one editor request on stdin and stdout: the diagnostics of a folder, or the hover text or the definition at a position. It links Epic's VerseAssist module. Applies to `ue6-main-f9f48a4bf1b9` and `ue6-main-7dc0dff55638` |
+| `verse-ide-analysis` | `verse.exe` compiles only the file it runs, so a function in another file of the same folder cannot be called, and an editor cannot check Verse code with the compiler that runs it. It makes `verse.exe` compile every `.verse` file directly in the folder as one program (up to 500 files and 32 MB; a file that defines `Main` is a program of its own with the files that define no `Main`), and adds `--ide-request`, which answers one editor request on stdin and stdout: the diagnostics of a folder, or the hover text or the definition at a position. It links Epic's VerseAssist module. Applies to `ue6-main-f9f48a4bf1b9` and `ue6-main-7dc0dff55638` |
 
 #### Rules for publishing a patch
 

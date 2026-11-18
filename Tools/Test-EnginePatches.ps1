@@ -628,9 +628,73 @@ try {
         'Main.verse' = "Main(Args:[]string, Env:[string]string)<suspends>:void =`n    Print(`"first`")`n"
         'Other.verse' = "Main(Args:[]string, Env:[string]string)<suspends>:void =`n    Print(`"second`")`n"
     }
-    Test-Case 'a folder with two Main functions does not run' {
-        $run = Invoke-VerseRun -ScriptArguments @((Join-Path $twoMainsFolder 'Main.verse'))
-        Assert-That ($run.ExitCode -ne 0) 'verse.exe ran a program that has two Main functions.'
+    Test-Case 'each file that defines Main in a folder runs as a program of its own' {
+        $first = Invoke-VerseRun -ScriptArguments @((Join-Path $twoMainsFolder 'Main.verse'))
+        Assert-That ($first.ExitCode -eq 0) "Exit code $($first.ExitCode). stderr: $($first.Stderr.Trim())"
+        Assert-That ($first.Stdout -like '*first*' -and $first.Stdout -notlike '*second*') `
+            "Unexpected output: $($first.Stdout.Trim())"
+        $second = Invoke-VerseRun -ScriptArguments @((Join-Path $twoMainsFolder 'Other.verse'))
+        Assert-That ($second.ExitCode -eq 0) "Exit code $($second.ExitCode). stderr: $($second.Stderr.Trim())"
+        Assert-That ($second.Stdout -like '*second*' -and $second.Stdout -notlike '*first*') `
+            "Unexpected output: $($second.Stdout.Trim())"
+    }
+
+    # Two programs that share Lib.verse and that each define Helper, which would be ambiguous in one program.
+    $sharedAText = "Helper():int = 1`nMain(Args:[]string, Env:[string]string)<suspends>:void =`n" +
+        "    Print(`"a={Helper() + Answer()}`")`n"
+    $sharedBText = "<# Main() in a comment does not count #>`nHelper():int = 2`n" +
+        "Main<public>(Args:[]string, Env:[string]string)<suspends>:void =`n    Print(`"b={Helper() + Answer()}`")`n"
+    $sharedFolder = New-TestFolder 'two-mains-shared' @{
+        'A.verse' = $sharedAText
+        'B.verse' = $sharedBText
+        'Lib.verse' = "Answer():int = 40`n"
+    }
+    $sharedB = Join-Path $sharedFolder 'B.verse'
+    $sharedLib = Join-Path $sharedFolder 'Lib.verse'
+
+    Test-Case 'programs in one folder share the files that define no Main and keep their own definitions' {
+        $runA = Invoke-VerseRun -ScriptArguments @((Join-Path $sharedFolder 'A.verse'))
+        Assert-That ($runA.ExitCode -eq 0) "Exit code $($runA.ExitCode). stderr: $($runA.Stderr.Trim())"
+        Assert-That ($runA.Stdout -like '*a=41*') "Unexpected output: $($runA.Stdout.Trim())"
+        $runB = Invoke-VerseRun -ScriptArguments @($sharedB)
+        Assert-That ($runB.ExitCode -eq 0) "Exit code $($runB.ExitCode). stderr: $($runB.Stderr.Trim())"
+        Assert-That ($runB.Stdout -like '*b=42*') "Unexpected output: $($runB.Stdout.Trim())"
+    }
+
+    foreach ($folder in @($twoMainsFolder, $sharedFolder)) {
+        Test-Case "check of the folder $(Split-Path -Leaf $folder) with two Main functions reports no errors" {
+            $reply = Invoke-IdeRequest (New-IdeRequestJson -Kind 'check' -Folder $folder)
+            Assert-ResponseOk $reply
+            $errors = @(Get-Diagnostics $reply 'error')
+            # The message is built only on failure, because indexing an empty array throws under StrictMode.
+            if ($errors.Count -gt 0) {
+                throw "$($errors.Count) errors, the first: $($errors[0].message)"
+            }
+        }
+    }
+
+    Test-Case 'check reports an error of a file that two programs share once' {
+        $libText = "Answer():int = Undefined`n"
+        $override = @{ path = (ConvertTo-IdePath $sharedLib); text = $libText }
+        $reply = Invoke-IdeRequest (New-IdeRequestJson -Kind 'check' -Folder $sharedFolder -Overrides @($override))
+        Assert-ResponseOk $reply
+        $expected = Get-TextPosition $libText 'Undefined'
+        $match = @(Get-Diagnostics $reply 'error' | Where-Object {
+                $_.path -eq $override.path -and
+                $_.range.start.line -eq $expected.line -and $_.range.start.byte -eq $expected.byte
+            })
+        Assert-That ($match.Count -eq 1) "The error at the unknown identifier was reported $($match.Count) times."
+    }
+
+    Test-Case 'definition in a file that defines Main points into that file, not into another program' {
+        $position = Get-TextPosition $sharedBText 'Helper()' -Occurrence 1
+        $reply = Invoke-IdeRequest (New-IdeRequestJson -Kind 'definition' -Folder $sharedFolder -Target $sharedB `
+                -Position $position)
+        Assert-ResponseOk $reply
+        $definition = Get-Field $reply.Response 'definition'
+        Assert-That ($null -ne $definition) 'No definition was returned.'
+        Assert-That ($definition.path -eq (ConvertTo-IdePath $sharedB)) "The definition is in '$($definition.path)'."
+        Assert-That ($definition.range.start.line -eq 1) 'The definition is not on the line of Helper in B.verse.'
     }
 
     $brokenSiblingFolder = New-TestFolder 'broken-sibling' @{
